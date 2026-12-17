@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
+#include <random>
+#include <thread>
 
 #include <hector_testing_utils/hector_testing_utils.hpp>
 
@@ -14,8 +17,10 @@
 #include <simple_pointcloud_octomap_updater/simple_pointcloud_octomap_updater.hpp>
 #if __has_include( <tf2_ros/buffer.hpp>) // Lyrical and newer
   #include <tf2_ros/buffer.hpp>
+  #include <tf2_ros/transform_broadcaster.hpp>
 #else
   #include <tf2_ros/buffer.h>
+  #include <tf2_ros/transform_broadcaster.h>
 #endif
 #include <visualization_msgs/msg/marker.hpp>
 
@@ -340,6 +345,60 @@ TEST_F( SimpleOctomapUpdaterFixture, LocalOctomapPublishedByOnlyOneInstance )
   second_updater->stop();
 }
 
+// The tf message filter hands over a cloud that waited for its transform in the tf listener thread,
+// while a cloud that needs no wait is processed in the executor. Run under ThreadSanitizer to bite.
+TEST_F( SimpleOctomapUpdaterFixture, CloudsFromTheTfThreadAndTheExecutorAreIntegrated )
+{
+  const std::string name_space = "simple_octomap";
+  const std::string topic = "/test_cloud";
+  configure_params( name_space, topic, false );
+  ASSERT_TRUE( updater_->setParams( name_space ) );
+  updater_->start();
+
+  auto pub =
+      tester_node_->create_publisher<sensor_msgs::msg::PointCloud2>( topic, rclcpp::SensorDataQoS() );
+  tf2_ros::TransformBroadcaster broadcaster( tester_node_ );
+  ASSERT_TRUE( executor_->spin_until( [&]() { return pub->get_subscription_count() > 0; }, 5s ) );
+
+  std::vector<geometry_msgs::msg::Point> points;
+  for ( int i = 0; i < 2000; ++i ) {
+    geometry_msgs::msg::Point point;
+    point.x = 2.0 * std::cos( 0.01 * i );
+    point.y = 2.0 * std::sin( 0.01 * i );
+    point.z = 0.001 * i;
+    points.push_back( point );
+  }
+
+  std::atomic<bool> done{ false };
+  std::thread feeder( [&]() {
+    const rclcpp::Time start = tester_node_->now();
+    for ( int i = 0; i < 200; ++i ) {
+      // The transform lags two clouds behind, so the filter holds each sensor cloud until it arrives
+      const rclcpp::Time stamp = start + rclcpp::Duration( i * 10ms );
+      pub->publish( make_point_cloud( "sensor", stamp, points ) );
+      pub->publish( make_point_cloud( "map", stamp, points ) );
+      geometry_msgs::msg::TransformStamped transform;
+      transform.header.stamp = stamp - rclcpp::Duration( 20ms );
+      transform.header.frame_id = "map";
+      transform.child_frame_id = "sensor";
+      transform.transform.translation.z = 1.0;
+      transform.transform.rotation.w = 1.0;
+      broadcaster.sendTransform( transform );
+      std::this_thread::sleep_for( 5ms );
+    }
+    done = true;
+  } );
+  executor_->spin_until( [&]() { return done.load(); }, 30s );
+  feeder.join();
+
+  EXPECT_TRUE( executor_->spin_until(
+      [this]() {
+        return is_occupied( octomap::point3d( 2.0F, 0.0F, 0.0F ) ) &&
+               is_occupied( octomap::point3d( 2.0F, 0.0F, 1.0F ) );
+      },
+      5s ) );
+}
+
 TEST( LocalOctomapHelpers, CollectOccupiedLeavesRespectsBoxAndOccupancy )
 {
   octomap::OcTree tree( 0.1 );
@@ -383,6 +442,87 @@ TEST( LocalOctomapHelpers, BuildOccupiedTreeExpandsCoarseLeaves )
     EXPECT_TRUE( tree->isNodeOccupied( node ) );
   }
   EXPECT_EQ( tree->search( octomap::point3d( 0.45F, 0.05F, 0.05F ) ), nullptr );
+}
+
+/* The update with hash sets that CloudCells replaces. */
+void update_with_key_sets( octomap::OcTree &tree, const octomap::point3d &origin,
+                           const std::vector<octomap::point3d> &points, double max_range )
+{
+  octomap::KeySet free_cells, occupied_cells, clip_cells;
+  octomap::KeyRay key_ray;
+  for ( const octomap::point3d &point : points ) {
+    const octomap::point3d ray = point - origin;
+    if ( ray.norm() > max_range )
+      clip_cells.insert( tree.coordToKey( origin + ray.normalized() * max_range ) );
+    else
+      occupied_cells.insert( tree.coordToKey( point ) );
+  }
+  for ( const octomap::OcTreeKey &cell : occupied_cells ) {
+    if ( tree.computeRayKeys( origin, tree.keyToCoord( cell ), key_ray ) )
+      free_cells.insert( key_ray.begin(), key_ray.end() );
+  }
+  for ( const octomap::OcTreeKey &cell : clip_cells ) {
+    free_cells.insert( cell );
+    if ( tree.computeRayKeys( origin, tree.keyToCoord( cell ), key_ray ) )
+      free_cells.insert( key_ray.begin(), key_ray.end() );
+  }
+  for ( const octomap::OcTreeKey &cell : occupied_cells ) free_cells.erase( cell );
+  for ( const octomap::OcTreeKey &cell : free_cells ) tree.updateNode( cell, false );
+  for ( const octomap::OcTreeKey &cell : occupied_cells ) tree.updateNode( cell, true );
+}
+
+TEST( CloudCells, BuildsTheSameMapAsKeySets )
+{
+  const double max_range = 2.0;
+  octomap::OcTree expected( 0.05 ), actual( 0.05 );
+  occupancy_map_monitor::CloudCells cells;
+  std::mt19937 generator( 7 );
+  std::uniform_real_distribution<float> noise( -0.03F, 0.03F );
+  std::uniform_real_distribution<float> angle( -3.14F, 3.14F );
+  /* a box of 3 m around a moving sensor, seen often enough to saturate and prune cells,
+   * with an open side so that rays are clipped */
+  for ( int cloud = 0; cloud < 40; ++cloud ) {
+    const octomap::point3d origin( 0.02F * cloud, 0.3F, 0.1F );
+    std::vector<octomap::point3d> points;
+    for ( int i = 0; i < 2000; ++i ) {
+      const float yaw = angle( generator ), pitch = 0.5F * angle( generator );
+      const octomap::point3d direction( std::cos( pitch ) * std::cos( yaw ),
+                                        std::cos( pitch ) * std::sin( yaw ), std::sin( pitch ) );
+      float distance = 10.0F;
+      if ( direction.x() < 0.0F )
+        distance = std::min( distance, ( -1.5F - origin.x() ) / direction.x() );
+      for ( int axis = 1; axis < 3; ++axis ) {
+        if ( direction( axis ) != 0.0F )
+          distance =
+              std::min( distance, ( std::copysign( 1.5F, direction( axis ) ) - origin( axis ) ) /
+                                      direction( axis ) );
+      }
+      points.push_back( origin + direction * ( distance + noise( generator ) ) );
+    }
+    update_with_key_sets( expected, origin, points, max_range );
+
+    cells.clear();
+    for ( const octomap::point3d &point : points ) {
+      const octomap::point3d ray = point - origin;
+      if ( ray.norm() > max_range )
+        cells.addClipped( actual.coordToKey( origin + ray.normalized() * max_range ) );
+      else
+        cells.addOccupied( actual.coordToKey( point ) );
+    }
+    cells.traceRays( actual, origin );
+    cells.updateTree( actual );
+    ASSERT_TRUE( expected == actual ) << "maps differ after cloud " << cloud;
+  }
+  /* the scene has to reach the cases that the shortcuts of CloudCells are about */
+  size_t occupied = 0, pruned_free = 0;
+  for ( auto it = expected.begin_leafs(); it != expected.end_leafs(); ++it ) {
+    if ( expected.isNodeOccupied( *it ) )
+      ++occupied;
+    else if ( it.getDepth() <= 12 && it->getLogOdds() <= expected.getClampingThresMinLog() )
+      ++pruned_free;
+  }
+  EXPECT_GT( occupied, 1000u );
+  EXPECT_GT( pruned_free, 0u );
 }
 
 TEST_F( SimpleOctomapUpdaterFixture, LocalOctomapPublishesCroppedMap )

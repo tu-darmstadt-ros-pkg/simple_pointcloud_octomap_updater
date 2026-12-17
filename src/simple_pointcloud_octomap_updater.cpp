@@ -477,6 +477,8 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg )
 {
   RCLCPP_DEBUG( logger_, "Received a new point cloud message" );
+  // The tf message filter also calls back from the tf listener thread
+  const std::lock_guard<std::mutex> lock( cloud_mutex_ );
 
   if ( !enabled_ || !treeReady() ) {
     return;
@@ -533,12 +535,12 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
   if ( !updateTransformCache( cloud_msg->header.frame_id, cloud_msg->header.stamp ) )
     return;
 
-  octomap::KeySet free_cells, occupied_cells, clip_cells;
+  cells_.clear();
   tree_->lockRead();
 
   try {
-    /* do ray tracing to find which cells this point cloud indicates should be free, and which it
-     * indicates should be occupied */
+    /* find which cells this point cloud indicates should be occupied, and trace the rays to
+     * them to find which it indicates should be free */
     for ( unsigned int row = 0; row < cloud_msg->height; row += point_subsample_ ) {
       // Re-derive the iterator from the row start so that a width that is not a multiple of
       // point_subsample_ does not carry an offset over into the next row.
@@ -560,28 +562,16 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
             tf2::Vector3 clipped_point_tf =
                 map_h_sensor *
                 ( tf2::Vector3( pt_iter[0], pt_iter[1], pt_iter[2] ).normalize() * max_range_ );
-            clip_cells.insert( tree_->coordToKey( clipped_point_tf.getX(), clipped_point_tf.getY(),
+            cells_.addClipped( tree_->coordToKey( clipped_point_tf.getX(), clipped_point_tf.getY(),
                                                   clipped_point_tf.getZ() ) );
           } else {
-            occupied_cells.insert(
+            cells_.addOccupied(
                 tree_->coordToKey( point_tf.getX(), point_tf.getY(), point_tf.getZ() ) );
           }
         }
       }
     }
-
-    /* compute the free cells along each ray that ends at an occupied cell */
-    for ( const octomap::OcTreeKey &occupied_cell : occupied_cells ) {
-      if ( tree_->computeRayKeys( sensor_origin, tree_->keyToCoord( occupied_cell ), key_ray_ ) )
-        free_cells.insert( key_ray_.begin(), key_ray_.end() );
-    }
-
-    /* compute the free cells along each ray that ends at a clipped cell */
-    for ( const octomap::OcTreeKey &clip_cell : clip_cells ) {
-      free_cells.insert( clip_cell );
-      if ( tree_->computeRayKeys( sensor_origin, tree_->keyToCoord( clip_cell ), key_ray_ ) )
-        free_cells.insert( key_ray_.begin(), key_ray_.end() );
-    }
+    cells_.traceRays( *tree_, sensor_origin );
   } catch ( ... ) {
     tree_->unlockRead();
     return;
@@ -589,19 +579,10 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
 
   tree_->unlockRead();
 
-  /* occupied cells are not free */
-  for ( const octomap::OcTreeKey &occupied_cell : occupied_cells )
-    free_cells.erase( occupied_cell );
-
   tree_->lockWrite();
 
   try {
-    /* mark free cells only if not seen occupied in this cloud */
-    for ( const octomap::OcTreeKey &free_cell : free_cells ) tree_->updateNode( free_cell, false );
-
-    /* now mark all occupied cells */
-    for ( const octomap::OcTreeKey &occupied_cell : occupied_cells )
-      tree_->updateNode( occupied_cell, true );
+    cells_.updateTree( *tree_ );
   } catch ( ... ) {
     RCLCPP_ERROR( logger_, "Internal error while updating octree" );
   }
