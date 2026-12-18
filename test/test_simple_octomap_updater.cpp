@@ -319,6 +319,32 @@ TEST_F( SimpleOctomapUpdaterFixture, DistanceServiceHitsOccupiedCell )
   ASSERT_EQ( marker->points.size(), 2u );
 }
 
+TEST_F( SimpleOctomapUpdaterFixture, DistanceServiceRateLimitsTransformErrors )
+{
+  using Service = hector_worldmodel_msgs::srv::GetDistanceToObstacle;
+
+  const std::string name_space = "simple_octomap";
+  configure_params( name_space, "/test_cloud", true );
+  ASSERT_TRUE( updater_->setParams( name_space ) );
+  auto client = tester_node_->create_test_client<Service>( "get_distance_to_obstacle" );
+  ASSERT_TRUE( tester_node_->wait_for_all_connections( *executor_, 5s ) );
+
+  hector_testing_utils::LogCapture logs;
+  auto request = std::make_shared<Service::Request>();
+  request->point.header.frame_id = "unknown_frame";
+  request->point.point.x = 1.0;
+  for ( int i = 0; i < 3; ++i ) {
+    const auto response =
+        hector_testing_utils::call_service<Service>( client->get(), request, *executor_ );
+    ASSERT_NE( response, nullptr );
+    EXPECT_EQ( response->distance, -1.0 );
+  }
+  int errors = 0;
+  for ( const auto &log : logs.get_logs() )
+    errors += log.message.find( "Transform error" ) != std::string::npos;
+  EXPECT_LE( errors, 1 );
+}
+
 // A cloud callback may change the tree in another thread while the ray is cast
 TEST_F( SimpleOctomapUpdaterFixture, DistanceServiceWaitsForTheTreeLock )
 {

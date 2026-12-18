@@ -509,7 +509,8 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
                           cloud_msg->header.stamp, rclcpp::Duration::from_seconds( tf_timeout_ ) ),
                       map_h_sensor );
       } catch ( tf2::TransformException &ex ) {
-        RCLCPP_ERROR_STREAM( logger_, "Transform error of sensor data: " << ex.what()
+        RCLCPP_ERROR_STREAM_THROTTLE( logger_, *node_->get_clock(), 5000,
+                                      "Transform error of sensor data: " << ex.what()
                                                                          << "; quitting callback" );
         return;
       }
@@ -620,7 +621,8 @@ void SimplePointCloudOctomapUpdater::handleGetDistance(
                           req->point.header.stamp, rclcpp::Duration::from_seconds( tf_timeout_ ) ),
                       map_h_sensor );
       } catch ( tf2::TransformException &ex ) {
-        RCLCPP_ERROR_STREAM( logger_, "Transform error of sensor data: " << ex.what()
+        RCLCPP_ERROR_STREAM_THROTTLE( logger_, *node_->get_clock(), 5000,
+                                      "Transform error of sensor data: " << ex.what()
                                                                          << "; quitting callback" );
         return;
       }
