@@ -165,6 +165,12 @@ bool SimplePointCloudOctomapUpdater::setParams( const std::string &name_space )
     tf_timeout_ = 0.0;
   }
 
+  // Optional: TF Queue Size
+  node_->get_parameter_or( name_space + ".tf_queue_size", tf_queue_size_, tf_queue_size_ );
+  if ( tf_queue_size_ < 1 ) {
+    tf_queue_size_ = 1;
+  }
+
   // Optional: Publish Distance Service
   node_->get_parameter_or( name_space + ".publish_distance_service", publish_service_, false );
 
@@ -446,12 +452,18 @@ void SimplePointCloudOctomapUpdater::start()
       createSensorDataSubscriber<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>(
           node_, point_cloud_topic_, options );
   if ( tf_listener_ && tf_buffer_ && !monitor_->getMapFrame().empty() ) {
+    received_clouds_ = 0;
+    handed_on_clouds_ = 0;
     point_cloud_filter_ = std::make_unique<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
-        *point_cloud_subscriber_, *tf_buffer_, monitor_->getMapFrame(), 5, node_ );
+        *point_cloud_subscriber_, *tf_buffer_, monitor_->getMapFrame(), tf_queue_size_, node_ );
     point_cloud_filter_->registerCallback(
         [this]( const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud ) {
+          ++handed_on_clouds_;
           cloudMsgCallback( cloud );
         } );
+    // The filter has no failure callback, so its drops are counted here
+    point_cloud_subscriber_->registerCallback(
+        [this]( const sensor_msgs::msg::PointCloud2::ConstSharedPtr & ) { warnIfCloudsDropped(); } );
     RCLCPP_DEBUG( logger_, "Listening to '%s' using message filter with target frame '%s'",
                   point_cloud_topic_.c_str(), point_cloud_filter_->getTargetFramesString().c_str() );
   } else {
@@ -471,6 +483,19 @@ void SimplePointCloudOctomapUpdater::stop()
   local_viz_timer_.reset();
   enable_octomap_service_.reset();
   distance_service_.reset();
+}
+
+void SimplePointCloudOctomapUpdater::warnIfCloudsDropped()
+{
+  // More clouds than the filter queue holds are not handed on, so it dropped the oldest
+  if ( ++received_clouds_ - handed_on_clouds_ <= tf_queue_size_ )
+    return;
+  // Only further drops warn again
+  received_clouds_ = handed_on_clouds_ + tf_queue_size_;
+  RCLCPP_WARN_THROTTLE(
+      logger_, *node_->get_clock(), 5000,
+      "Dropping clouds of '%s', their transform to '%s' is more than %d clouds late",
+      point_cloud_topic_.c_str(), monitor_->getMapFrame().c_str(), tf_queue_size_ );
 }
 
 void SimplePointCloudOctomapUpdater::cloudMsgCallback(

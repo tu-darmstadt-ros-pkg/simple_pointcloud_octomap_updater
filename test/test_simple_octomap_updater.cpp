@@ -17,9 +17,11 @@
 #include <simple_pointcloud_octomap_updater/simple_pointcloud_octomap_updater.hpp>
 #if __has_include( <tf2_ros/buffer.hpp>) // Lyrical and newer
   #include <tf2_ros/buffer.hpp>
+  #include <tf2_ros/static_transform_broadcaster.hpp>
   #include <tf2_ros/transform_broadcaster.hpp>
 #else
   #include <tf2_ros/buffer.h>
+  #include <tf2_ros/static_transform_broadcaster.h>
   #include <tf2_ros/transform_broadcaster.h>
 #endif
 #include <visualization_msgs/msg/marker.hpp>
@@ -455,6 +457,70 @@ TEST_F( SimpleOctomapUpdaterFixture, CloudsFromTheTfThreadAndTheExecutorAreInteg
                is_occupied( octomap::point3d( 2.0F, 0.0F, 1.0F ) );
       },
       5s ) );
+}
+
+TEST_F( SimpleOctomapUpdaterFixture, CloudsWaitingLongerThanTheTfQueueAreDroppedWithAWarning )
+{
+  const std::string name_space = "simple_octomap";
+  const std::string topic = "/test_cloud";
+  configure_params( name_space, topic, false );
+  declare_or_set_param( name_space + ".tf_queue_size", 3 );
+  ASSERT_TRUE( updater_->setParams( name_space ) );
+  updater_->start();
+  auto pub = tester_node_->create_test_publisher<sensor_msgs::msg::PointCloud2>(
+      topic, rclcpp::SensorDataQoS() );
+  ASSERT_TRUE( tester_node_->wait_for_all_connections( *executor_, 5s ) );
+
+  hector_testing_utils::LogCapture logs;
+  geometry_msgs::msg::Point point;
+  point.x = 1.0;
+  for ( int i = 0; i < 3; ++i ) {
+    pub->publish( make_point_cloud( "sensor", tester_node_->now(), { point } ) );
+    spin_for( 50ms );
+  }
+  spin_for( 200ms );
+  EXPECT_FALSE( logs.has_log( "Dropping clouds" ) );
+
+  for ( int i = 0; i < 3; ++i ) {
+    pub->publish( make_point_cloud( "sensor", tester_node_->now(), { point } ) );
+    spin_for( 50ms );
+  }
+  ASSERT_TRUE( logs.wait_for_log( *executor_, "Dropping clouds of '/test_cloud'", 2s ) );
+  int warnings = 0;
+  for ( const auto &log : logs.get_logs() )
+    warnings += log.message.find( "Dropping clouds" ) != std::string::npos;
+  EXPECT_EQ( warnings, 1 );
+}
+
+TEST_F( SimpleOctomapUpdaterFixture, TfQueueSizeLetsCloudsWaitForALateTransform )
+{
+  const std::string name_space = "simple_octomap";
+  const std::string topic = "/test_cloud";
+  configure_params( name_space, topic, false );
+  declare_or_set_param( name_space + ".tf_queue_size", 10 );
+  ASSERT_TRUE( updater_->setParams( name_space ) );
+  updater_->start();
+  auto pub = tester_node_->create_test_publisher<sensor_msgs::msg::PointCloud2>(
+      topic, rclcpp::SensorDataQoS() );
+  ASSERT_TRUE( tester_node_->wait_for_all_connections( *executor_, 5s ) );
+
+  for ( int i = 0; i < 8; ++i ) {
+    geometry_msgs::msg::Point point;
+    point.x = 1.5 * std::cos( 0.5 * i );
+    point.y = 1.5 * std::sin( 0.5 * i );
+    pub->publish( make_point_cloud( "sensor", tester_node_->now(), { point } ) );
+    spin_for( 50ms );
+  }
+  tf2_ros::StaticTransformBroadcaster broadcaster( tester_node_ );
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.stamp = tester_node_->now();
+  transform.header.frame_id = "map";
+  transform.child_frame_id = "sensor";
+  transform.transform.rotation.w = 1.0;
+  broadcaster.sendTransform( transform );
+
+  EXPECT_TRUE( executor_->spin_until(
+      [this]() { return is_occupied( octomap::point3d( 1.5F, 0.0F, 0.0F ) ); }, 5s ) );
 }
 
 TEST( LocalOctomapHelpers, CollectOccupiedLeavesRespectsBoxAndOccupancy )

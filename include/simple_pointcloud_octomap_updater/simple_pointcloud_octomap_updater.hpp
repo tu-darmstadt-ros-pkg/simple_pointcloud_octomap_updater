@@ -110,6 +110,7 @@ public:
 
 private:
   void cloudMsgCallback( const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg );
+  void warnIfCloudsDropped();
   void publishOctomap();      // Lazy publisher callback (full map)
   void publishLocalOctomap(); // Lazy publisher callback (cropped/coarsened local map)
 
@@ -135,6 +136,7 @@ private:
   double max_update_rate_;
   std::string ns_;
   double tf_timeout_{ 0.5 };
+  int tf_queue_size_{ 5 };
   bool publish_service_{ false };
 
   /* Global octomap visualization params (full map) */
@@ -151,6 +153,8 @@ private:
 
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> point_cloud_subscriber_;
   std::unique_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> point_cloud_filter_;
+  int64_t received_clouds_{ 0 };
+  std::atomic<int64_t> handed_on_clouds_{ 0 };
   std::mutex cloud_mutex_;
   CloudCells cells_;
 
