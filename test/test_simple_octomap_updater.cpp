@@ -319,6 +319,38 @@ TEST_F( SimpleOctomapUpdaterFixture, DistanceServiceHitsOccupiedCell )
   ASSERT_EQ( marker->points.size(), 2u );
 }
 
+// A cloud callback may change the tree in another thread while the ray is cast
+TEST_F( SimpleOctomapUpdaterFixture, DistanceServiceWaitsForTheTreeLock )
+{
+  using Service = hector_worldmodel_msgs::srv::GetDistanceToObstacle;
+
+  const std::string name_space = "simple_octomap";
+  configure_params( name_space, "/test_cloud", true );
+  ASSERT_TRUE( updater_->setParams( name_space ) );
+  auto client = tester_node_->create_test_client<Service>( "get_distance_to_obstacle" );
+  ASSERT_TRUE( tester_node_->wait_for_all_connections( *executor_, 5s ) );
+
+  std::atomic<bool> locked{ false }, released{ false };
+  std::thread writer( [&]() {
+    auto tree = monitor_->getOcTreePtr();
+    tree->lockWrite();
+    locked = true;
+    std::this_thread::sleep_for( 300ms );
+    released = true;
+    tree->unlockWrite();
+  } );
+  while ( !locked ) std::this_thread::sleep_for( 1ms );
+
+  auto request = std::make_shared<Service::Request>();
+  request->point.header.frame_id = "map";
+  request->point.point.x = 1.0;
+  const auto response =
+      hector_testing_utils::call_service<Service>( client->get(), request, *executor_ );
+  EXPECT_TRUE( released );
+  writer.join();
+  EXPECT_NE( response, nullptr );
+}
+
 TEST_F( SimpleOctomapUpdaterFixture, LocalOctomapPublishedByOnlyOneInstance )
 {
   // two updater instances (as with two configured sensors) must not both publish the shared map
