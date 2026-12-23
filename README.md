@@ -27,8 +27,6 @@ service, allowing other nodes to query "distance to obstacle" without needing th
   service queries.
 - **Parallel Execution:** Service requests are handled in a **Reentrant Callback Group**, allowing multiple distance
   queries to be processed simultaneously without blocking the main update loop.
-- **Dynamic Parameters:** Critical parameters (ranges, subsampling, timeouts) can be reconfigured at runtime without
-  restarting the node.
 - **Local Octomap Visualization:** Publishes a cropped (and optionally coarsened) occupied-only octomap around the
   robot for low-bandwidth operator visualization.
 
@@ -54,6 +52,8 @@ front_lidar_pointcloud:
   max_update_rate: 50.0
   # Optional: TF lookup timeout for service calls (default: 0.5s)
   tf_timeout: 0.5
+  # Optional: clouds that may wait for their transform into the octomap frame (default: 5)
+  tf_queue_size: 5
 
 back_lidar_pointcloud:
   sensor_plugin: occupancy_map_monitor/SimplePointCloudOctomapUpdater
@@ -69,8 +69,8 @@ back_lidar_pointcloud:
 
 ## ⚙️ Parameters
 
-The following parameters are dynamically reconfigurable. Ranges are validated at runtime (e.g., you cannot set
-`min_range` >= `max_range`).
+Parameters are read once when the plugin starts. A change takes effect after a restart of the node that loads the
+plugin. Invalid values are clamped (e.g., a negative range becomes 0, a `point_subsample` below 1 becomes 1).
 
 | Parameter           | Type   | Default    | Description                                              |
 |---------------------|--------|------------|----------------------------------------------------------|
@@ -80,6 +80,7 @@ The following parameters are dynamically reconfigurable. Ranges are validated at
 | `min_range`         | double | 0.0        | Ignore points closer than this distance.                 |
 | `max_range`         | double | inf        | Ignore points further than this distance.                |
 | `tf_timeout`        | double | 0.5        | Max time to wait for TF transforms during service calls. |
+| `tf_queue_size`     | int    | 5          | Clouds that may wait for their transform into the octomap frame. Older ones are dropped with a throttled warning. At 10 Hz, 5 clouds wait up to 0.5 s. |
 | `global_viz.frequency` | double | 0.0     | Hz for publishing the full octomap (0.0 = disabled, topic not advertised). |
 | `global_viz.topic`  | string | `global_octomap` | Topic for the full octomap publisher.              |
 

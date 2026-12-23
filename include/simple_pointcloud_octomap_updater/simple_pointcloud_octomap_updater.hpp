@@ -59,9 +59,11 @@
 #include <hector_worldmodel_msgs/srv/get_distance_to_obstacle.hpp>
 #include <memory>
 #include <moveit/occupancy_map_monitor/occupancy_map_updater.hpp>
+#include <mutex>
 #include <octomap/OcTree.h>
 #include <octomap_msgs/msg/octomap.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <simple_pointcloud_octomap_updater/cloud_cells.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <vector>
 #include <visualization_msgs/msg/marker.hpp>
@@ -108,6 +110,7 @@ public:
 
 private:
   void cloudMsgCallback( const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg );
+  void warnIfCloudsDropped();
   void publishOctomap();      // Lazy publisher callback (full map)
   void publishLocalOctomap(); // Lazy publisher callback (cropped/coarsened local map)
 
@@ -133,6 +136,7 @@ private:
   double max_update_rate_;
   std::string ns_;
   double tf_timeout_{ 0.5 };
+  int tf_queue_size_{ 5 };
   bool publish_service_{ false };
 
   /* Global octomap visualization params (full map) */
@@ -149,7 +153,10 @@ private:
 
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> point_cloud_subscriber_;
   std::unique_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> point_cloud_filter_;
-  octomap::KeyRay key_ray_;
+  int64_t received_clouds_{ 0 };
+  std::atomic<int64_t> handed_on_clouds_{ 0 };
+  std::mutex cloud_mutex_;
+  CloudCells cells_;
 
   rclcpp::CallbackGroup::SharedPtr service_callback_group_;
   rclcpp::Service<hector_worldmodel_msgs::srv::GetDistanceToObstacle>::SharedPtr distance_service_;

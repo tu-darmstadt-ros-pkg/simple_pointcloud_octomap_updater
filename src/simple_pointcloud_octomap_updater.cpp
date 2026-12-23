@@ -165,6 +165,12 @@ bool SimplePointCloudOctomapUpdater::setParams( const std::string &name_space )
     tf_timeout_ = 0.0;
   }
 
+  // Optional: TF Queue Size
+  node_->get_parameter_or( name_space + ".tf_queue_size", tf_queue_size_, tf_queue_size_ );
+  if ( tf_queue_size_ < 1 ) {
+    tf_queue_size_ = 1;
+  }
+
   // Optional: Publish Distance Service
   node_->get_parameter_or( name_space + ".publish_distance_service", publish_service_, false );
 
@@ -446,12 +452,18 @@ void SimplePointCloudOctomapUpdater::start()
       createSensorDataSubscriber<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>(
           node_, point_cloud_topic_, options );
   if ( tf_listener_ && tf_buffer_ && !monitor_->getMapFrame().empty() ) {
+    received_clouds_ = 0;
+    handed_on_clouds_ = 0;
     point_cloud_filter_ = std::make_unique<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
-        *point_cloud_subscriber_, *tf_buffer_, monitor_->getMapFrame(), 5, node_ );
+        *point_cloud_subscriber_, *tf_buffer_, monitor_->getMapFrame(), tf_queue_size_, node_ );
     point_cloud_filter_->registerCallback(
         [this]( const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud ) {
+          ++handed_on_clouds_;
           cloudMsgCallback( cloud );
         } );
+    // The filter has no failure callback, so its drops are counted here
+    point_cloud_subscriber_->registerCallback(
+        [this]( const sensor_msgs::msg::PointCloud2::ConstSharedPtr & ) { warnIfCloudsDropped(); } );
     RCLCPP_DEBUG( logger_, "Listening to '%s' using message filter with target frame '%s'",
                   point_cloud_topic_.c_str(), point_cloud_filter_->getTargetFramesString().c_str() );
   } else {
@@ -473,10 +485,25 @@ void SimplePointCloudOctomapUpdater::stop()
   distance_service_.reset();
 }
 
+void SimplePointCloudOctomapUpdater::warnIfCloudsDropped()
+{
+  // More clouds than the filter queue holds are not handed on, so it dropped the oldest
+  if ( ++received_clouds_ - handed_on_clouds_ <= tf_queue_size_ )
+    return;
+  // Only further drops warn again
+  received_clouds_ = handed_on_clouds_ + tf_queue_size_;
+  RCLCPP_WARN_THROTTLE(
+      logger_, *node_->get_clock(), 5000,
+      "Dropping clouds of '%s', their transform to '%s' is more than %d clouds late",
+      point_cloud_topic_.c_str(), monitor_->getMapFrame().c_str(), tf_queue_size_ );
+}
+
 void SimplePointCloudOctomapUpdater::cloudMsgCallback(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg )
 {
   RCLCPP_DEBUG( logger_, "Received a new point cloud message" );
+  // The tf message filter also calls back from the tf listener thread
+  const std::lock_guard<std::mutex> lock( cloud_mutex_ );
 
   if ( !enabled_ || !treeReady() ) {
     return;
@@ -507,7 +534,8 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
                           cloud_msg->header.stamp, rclcpp::Duration::from_seconds( tf_timeout_ ) ),
                       map_h_sensor );
       } catch ( tf2::TransformException &ex ) {
-        RCLCPP_ERROR_STREAM( logger_, "Transform error of sensor data: " << ex.what()
+        RCLCPP_ERROR_STREAM_THROTTLE( logger_, *node_->get_clock(), 5000,
+                                      "Transform error of sensor data: " << ex.what()
                                                                          << "; quitting callback" );
         return;
       }
@@ -533,12 +561,12 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
   if ( !updateTransformCache( cloud_msg->header.frame_id, cloud_msg->header.stamp ) )
     return;
 
-  octomap::KeySet free_cells, occupied_cells, clip_cells;
+  cells_.clear();
   tree_->lockRead();
 
   try {
-    /* do ray tracing to find which cells this point cloud indicates should be free, and which it
-     * indicates should be occupied */
+    /* find which cells this point cloud indicates should be occupied, and trace the rays to
+     * them to find which it indicates should be free */
     for ( unsigned int row = 0; row < cloud_msg->height; row += point_subsample_ ) {
       // Re-derive the iterator from the row start so that a width that is not a multiple of
       // point_subsample_ does not carry an offset over into the next row.
@@ -560,28 +588,16 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
             tf2::Vector3 clipped_point_tf =
                 map_h_sensor *
                 ( tf2::Vector3( pt_iter[0], pt_iter[1], pt_iter[2] ).normalize() * max_range_ );
-            clip_cells.insert( tree_->coordToKey( clipped_point_tf.getX(), clipped_point_tf.getY(),
+            cells_.addClipped( tree_->coordToKey( clipped_point_tf.getX(), clipped_point_tf.getY(),
                                                   clipped_point_tf.getZ() ) );
           } else {
-            occupied_cells.insert(
+            cells_.addOccupied(
                 tree_->coordToKey( point_tf.getX(), point_tf.getY(), point_tf.getZ() ) );
           }
         }
       }
     }
-
-    /* compute the free cells along each ray that ends at an occupied cell */
-    for ( const octomap::OcTreeKey &occupied_cell : occupied_cells ) {
-      if ( tree_->computeRayKeys( sensor_origin, tree_->keyToCoord( occupied_cell ), key_ray_ ) )
-        free_cells.insert( key_ray_.begin(), key_ray_.end() );
-    }
-
-    /* compute the free cells along each ray that ends at a clipped cell */
-    for ( const octomap::OcTreeKey &clip_cell : clip_cells ) {
-      free_cells.insert( clip_cell );
-      if ( tree_->computeRayKeys( sensor_origin, tree_->keyToCoord( clip_cell ), key_ray_ ) )
-        free_cells.insert( key_ray_.begin(), key_ray_.end() );
-    }
+    cells_.traceRays( *tree_, sensor_origin );
   } catch ( ... ) {
     tree_->unlockRead();
     return;
@@ -589,19 +605,10 @@ void SimplePointCloudOctomapUpdater::cloudMsgCallback(
 
   tree_->unlockRead();
 
-  /* occupied cells are not free */
-  for ( const octomap::OcTreeKey &occupied_cell : occupied_cells )
-    free_cells.erase( occupied_cell );
-
   tree_->lockWrite();
 
   try {
-    /* mark free cells only if not seen occupied in this cloud */
-    for ( const octomap::OcTreeKey &free_cell : free_cells ) tree_->updateNode( free_cell, false );
-
-    /* now mark all occupied cells */
-    for ( const octomap::OcTreeKey &occupied_cell : occupied_cells )
-      tree_->updateNode( occupied_cell, true );
+    cells_.updateTree( *tree_ );
   } catch ( ... ) {
     RCLCPP_ERROR( logger_, "Internal error while updating octree" );
   }
@@ -639,7 +646,8 @@ void SimplePointCloudOctomapUpdater::handleGetDistance(
                           req->point.header.stamp, rclcpp::Duration::from_seconds( tf_timeout_ ) ),
                       map_h_sensor );
       } catch ( tf2::TransformException &ex ) {
-        RCLCPP_ERROR_STREAM( logger_, "Transform error of sensor data: " << ex.what()
+        RCLCPP_ERROR_STREAM_THROTTLE( logger_, *node_->get_clock(), 5000,
+                                      "Transform error of sensor data: " << ex.what()
                                                                          << "; quitting callback" );
         return;
       }
@@ -655,7 +663,9 @@ void SimplePointCloudOctomapUpdater::handleGetDistance(
                                   map_h_sensor.getOrigin().getZ() );
   octomap::point3d direction( direction_tf.getX(), direction_tf.getY(), direction_tf.getZ() );
   octomap::point3d end_ray;
+  tree_->lockRead();
   bool hit = tree_->castRay( sensor_origin, direction, end_ray, true );
+  tree_->unlockRead();
 
   // compute distance to end ray and fill response - if no hit, distance is infinity
   res->distance = hit ? ( sensor_origin - end_ray ).norm() : std::numeric_limits<double>::infinity();

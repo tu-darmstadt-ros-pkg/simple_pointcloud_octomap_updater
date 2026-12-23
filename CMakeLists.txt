@@ -36,7 +36,12 @@ foreach(dep ${DEPENDENCIES})
 endforeach()
 
 # --- Core Library ---
-add_library(${PROJECT_NAME}_core SHARED src/simple_pointcloud_octomap_updater.cpp)
+add_library(
+  ${PROJECT_NAME}_core
+  SHARED
+  src/cloud_cells.cpp
+  src/simple_pointcloud_octomap_updater.cpp
+)
 
 target_include_directories(
   ${PROJECT_NAME}_core
